@@ -148,7 +148,17 @@ const FIXTURE_EXCLUSIONS: ExclusionRow[] = [
   },
 ];
 
+interface ScanRunRow {
+  filing_date: string;
+  filings_scanned: number;
+}
+
+const FIXTURE_SCAN_RUNS: ScanRunRow[] = [
+  { filing_date: "2026-03-10", filings_scanned: 42 },
+];
+
 interface MockDbOptions {
+  scanRuns?: ScanRunRow[];
   verifiedBuys?: VerifiedBuyRow[];
   exclusions?: ExclusionRow[];
   failWithUnsuccessfulResult?: boolean;
@@ -156,6 +166,7 @@ interface MockDbOptions {
 }
 
 function createMockD1(options: MockDbOptions = {}): D1Database {
+  const scanRuns = options.scanRuns ?? FIXTURE_SCAN_RUNS;
   const verifiedBuys = options.verifiedBuys ?? FIXTURE_VERIFIED_BUYS;
   const exclusions = options.exclusions ?? FIXTURE_EXCLUSIONS;
 
@@ -171,11 +182,17 @@ function createMockD1(options: MockDbOptions = {}): D1Database {
 
         if (normalized.includes("MAX(latest_date) AS data_as_of")) {
           const allDates = [
+            ...scanRuns.map((r) => r.filing_date),
             ...verifiedBuys.map((r) => r.filing_date),
             ...exclusions.map((r) => r.filing_date),
           ].sort();
           const latest = allDates.length > 0 ? allDates[allDates.length - 1] : null;
           return [{ data_as_of: latest }];
+        }
+
+        if (normalized.includes("FROM scan_runs WHERE filing_date = ?")) {
+          const [date] = boundValues as [string];
+          return scanRuns.filter((r) => r.filing_date === date);
         }
 
         if (normalized.includes("FROM verified_buys WHERE filing_date = ? AND amount_usd >= ?")) {
@@ -304,7 +321,7 @@ describe("Cloudflare Worker API", () => {
     assert.equal(res.headers.get("Allow"), "GET");
   });
 
-  it("GET /health returns status ok, data_as_of, disclaimer, and security headers", async () => {
+  it("GET /health returns status ok, data_as_of, filings_scanned, disclaimer, and security headers", async () => {
     const res = await handler.fetch(makeRequest("/health"), env);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
@@ -312,7 +329,17 @@ describe("Cloudflare Worker API", () => {
     const body = (await res.json()) as Record<string, unknown>;
     assert.equal(body.status, "ok");
     assert.equal(body.data_as_of, "2026-03-10");
+    assert.equal(body.filings_scanned, 42);
     assert.equal(body.disclaimer, DISCLAIMER);
+
+    const emptyRes = await handler.fetch(makeRequest("/health"), {
+      DB: createMockD1({ scanRuns: [], verifiedBuys: [], exclusions: [] }),
+      RAPIDAPI_PROXY_SECRET: TEST_SECRET,
+    });
+    assert.equal(emptyRes.status, 200);
+    const emptyBody = (await emptyRes.json()) as Record<string, unknown>;
+    assert.equal(emptyBody.data_as_of, null);
+    assert.equal(emptyBody.filings_scanned, 0);
   });
 
   it("GET /v1/verified-buys filters by date, min_amount, and limit", async () => {

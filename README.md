@@ -7,7 +7,7 @@ Read-only JSON API and SEC EDGAR Form 4 verification pipeline that filters large
 ## Architecture
 
 - **API Runtime (`src/worker.ts`, `src/types.ts`, `wrangler.toml`)**: Read-only Cloudflare Worker in TypeScript serving JSON from Cloudflare D1 with `X-RapidAPI-Proxy-Secret` header authentication.
-- **Database Schema (`schema.sql`)**: Cloudflare D1 (SQLite) schema defining the `verified_buys` and `exclusions` tables and query indexes.
+- **Database Schema (`schema.sql`)**: Cloudflare D1 (SQLite) schema defining the `scan_runs`, `verified_buys`, and `exclusions` tables and query indexes.
 - **Ingestion Pipeline (`ingest/scan_form4.py`)**: Python script (standard library + `requests` only) that queries SEC EDGAR Form 4 filings for a target filing date, applies all eight verification/exclusion rules, scores surviving purchases, and outputs JSON and D1-ready SQL files.
 - **Tests (`tests/`)**: `pytest`-compatible Python ingestion tests with fixture Form 4 filings and Node test runner (`node:test`) tests for the Cloudflare Worker endpoints.
 
@@ -59,7 +59,7 @@ X-RapidAPI-Proxy-Secret: <RAPIDAPI_PROXY_SECRET>
 
 ### `GET /health`
 
-Returns service health and the latest filing date present in D1 (`data_as_of`).
+Returns service health, the latest filing date present in D1 (`data_as_of`), and the total Form 4 filings scanned for that date (`filings_scanned`, returning `0` when the database is empty).
 
 ### `GET /v1/verified-buys?date=&min_amount=&limit=`
 
@@ -85,14 +85,14 @@ Returns excluded Form 4 filings with machine-readable `reason` (such as `"10b5-1
 
 ## Pricing Tiers
 
-Configured RapidAPI plan structure (quotas only; no SLA or return claims):
+Configured RapidAPI plan structure with **hard monthly request caps and no silent overage billing** (data verification only, not investment advice; no SLA or return claims):
 
-| Tier | Monthly Price (USD) | Request Quota | Rate Limit | Included Endpoints |
+| Tier | Monthly Price (USD) | Hard Monthly Quota | Overage Policy | Included Endpoints |
 | --- | ---: | ---: | --- | --- |
-| **Basic** | $0 | 500 / month | 1 req/sec | `/health`, `/v1/verified-buys` |
-| **Pro** | $29 | 15,000 / month | 5 req/sec | All `/v1/*` endpoints |
-| **Ultra** | $99 | 100,000 / month | 15 req/sec | All `/v1/*` endpoints |
-| **Mega** | $249 | 500,000 / month | 30 req/sec | All `/v1/*` endpoints |
+| **Basic** | $0 | 100 / month | Hard cap (no overage) | `/health`, `/v1/verified-buys` |
+| **Pro** | $25 | 5,000 / month | Hard cap (no overage) | All `/v1/*` endpoints |
+| **Ultra** | $75 | 25,000 / month | Hard cap (no overage) | All `/v1/*` endpoints |
+| **Mega** | $150 | 100,000 / month | Hard cap (no overage) | All `/v1/*` endpoints |
 
 ## Local Usage
 

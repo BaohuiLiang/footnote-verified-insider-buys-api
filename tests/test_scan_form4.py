@@ -394,8 +394,12 @@ class TestRule8EdgarAccessAndPipeline(unittest.TestCase):
             try:
                 conn.executescript(SCHEMA_SQL_PATH.read_text(encoding="utf-8"))
                 conn.executescript(Path(summary["sql_path"]).read_text(encoding="utf-8"))
+                scan_run_rows = conn.execute(
+                    "SELECT filing_date, filings_scanned, verified_count, excluded_count FROM scan_runs"
+                ).fetchall()
                 verified_rows = conn.execute("SELECT ticker, amount_usd, score FROM verified_buys").fetchall()
                 excl_rows = conn.execute("SELECT ticker, reason FROM exclusions").fetchall()
+                self.assertEqual(scan_run_rows, [("2026-03-10", 2, 1, 1)])
                 self.assertEqual(verified_rows, [("ACME", 2500000.0, 70)])
                 self.assertEqual(excl_rows, [("DLTA", REASON_10B5_1)])
             finally:

@@ -1,6 +1,14 @@
 -- Cloudflare D1 (SQLite) schema for footnote-verified-insider-buys-api
 -- Data verification only, not investment advice.
 
+CREATE TABLE IF NOT EXISTS scan_runs (
+  filing_date TEXT PRIMARY KEY,
+  filings_scanned INTEGER NOT NULL,
+  verified_count INTEGER NOT NULL DEFAULT 0,
+  excluded_count INTEGER NOT NULL DEFAULT 0,
+  scanned_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS verified_buys (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   accession_number TEXT NOT NULL,

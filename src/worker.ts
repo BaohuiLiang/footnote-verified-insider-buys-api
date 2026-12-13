@@ -194,6 +194,8 @@ async function fetchDataAsOf(db: D1Database): Promise<string | null> {
   const row = await db
     .prepare(
       `SELECT MAX(latest_date) AS data_as_of FROM (
+        SELECT MAX(filing_date) AS latest_date FROM scan_runs
+        UNION ALL
         SELECT MAX(filing_date) AS latest_date FROM verified_buys
         UNION ALL
         SELECT MAX(filing_date) AS latest_date FROM exclusions
@@ -201,6 +203,17 @@ async function fetchDataAsOf(db: D1Database): Promise<string | null> {
     )
     .first<{ data_as_of: string | null }>();
   return row?.data_as_of ?? null;
+}
+
+async function fetchFilingsScanned(db: D1Database, dataAsOf: string | null): Promise<number> {
+  if (!dataAsOf) {
+    return 0;
+  }
+  const row = await db
+    .prepare(`SELECT filings_scanned FROM scan_runs WHERE filing_date = ?`)
+    .bind(dataAsOf)
+    .first<{ filings_scanned: number }>();
+  return row?.filings_scanned ?? 0;
 }
 
 export interface WorkerOptions {
@@ -261,10 +274,12 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
 
         if (pathname === "/health") {
           const dataAsOf = await fetchDataAsOf(env.DB);
+          const filingsScanned = await fetchFilingsScanned(env.DB, dataAsOf);
           return jsonResponse({
             status: "ok",
             service: SERVICE_NAME,
             data_as_of: dataAsOf,
+            filings_scanned: filingsScanned,
             disclaimer: DISCLAIMER,
           });
         }

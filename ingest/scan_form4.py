@@ -1224,6 +1224,9 @@ def sql_literal(value: Any) -> str:
 def render_d1_sql(
     verified_buys: Sequence[VerifiedBuy],
     exclusions: Sequence[Exclusion],
+    filing_date: Optional[str] = None,
+    filings_scanned: Optional[int] = None,
+    scanned_at: Optional[str] = None,
 ) -> str:
     """Generate standalone D1-compatible INSERT OR REPLACE statements."""
     lines: List[str] = [
@@ -1231,6 +1234,22 @@ def render_d1_sql(
         f"-- {DISCLAIMER}",
         "",
     ]
+
+    if filing_date is not None and filings_scanned is not None:
+        ts = scanned_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        run_values = [
+            filing_date,
+            int(filings_scanned),
+            len(verified_buys),
+            len(exclusions),
+            ts,
+        ]
+        rendered_run = ", ".join(sql_literal(v) for v in run_values)
+        lines.append(
+            "INSERT OR REPLACE INTO scan_runs ("
+            "filing_date, filings_scanned, verified_count, excluded_count, scanned_at"
+            f") VALUES ({rendered_run});"
+        )
 
     for buy in verified_buys:
         values = [
@@ -1334,8 +1353,18 @@ def write_outputs(
         json.dump(payload, fh, indent=2)
     os.replace(json_tmp, json_path)
 
+    scanned_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sql_tmp = sql_path.with_suffix(".sql.tmp")
-    sql_tmp.write_text(render_d1_sql(verified_buys, exclusions), encoding="utf-8")
+    sql_tmp.write_text(
+        render_d1_sql(
+            verified_buys,
+            exclusions,
+            filing_date=filing_date,
+            filings_scanned=total_filings,
+            scanned_at=scanned_at,
+        ),
+        encoding="utf-8",
+    )
     os.replace(sql_tmp, sql_path)
 
     return json_path, sql_path
