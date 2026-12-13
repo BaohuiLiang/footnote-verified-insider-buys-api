@@ -5,7 +5,7 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "footnote-verified-insider-buys"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "dbf72a9e-e914-4c34-b70f-c11f99009a0e"
 
 # Configure the RapidAPI shared proxy secret via Wrangler (never commit secrets):
 #   wrangler secret put RAPIDAPI_PROXY_SECRET
