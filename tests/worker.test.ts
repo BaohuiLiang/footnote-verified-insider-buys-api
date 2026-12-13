@@ -151,10 +151,21 @@ const FIXTURE_EXCLUSIONS: ExclusionRow[] = [
 interface ScanRunRow {
   filing_date: string;
   filings_scanned: number;
+  verified_count: number;
+  excluded_filings_count: number;
+  non_candidate_count: number;
+  skipped_count: number;
 }
 
 const FIXTURE_SCAN_RUNS: ScanRunRow[] = [
-  { filing_date: "2026-03-10", filings_scanned: 42 },
+  {
+    filing_date: "2026-03-10",
+    filings_scanned: 42,
+    verified_count: 2,
+    excluded_filings_count: 1,
+    non_candidate_count: 39,
+    skipped_count: 0,
+  },
 ];
 
 interface MockDbOptions {
@@ -218,7 +229,7 @@ function createMockD1(options: MockDbOptions = {}): D1Database {
         }
 
         if (normalized.includes("FROM verified_buys WHERE UPPER(ticker) = ? AND filing_date >= ?")) {
-          const [ticker, cutoff] = boundValues as [string, string];
+          const [ticker, cutoff, limit] = boundValues as [string, string, number];
           return verifiedBuys
             .filter((r) => r.ticker.toUpperCase() === ticker && r.filing_date >= cutoff)
             .sort(
@@ -226,7 +237,8 @@ function createMockD1(options: MockDbOptions = {}): D1Database {
                 b.filing_date.localeCompare(a.filing_date) ||
                 b.score - a.score ||
                 b.amount_usd - a.amount_usd,
-            );
+            )
+            .slice(0, limit);
         }
 
         if (normalized.includes("FROM exclusions WHERE filing_date = ?")) {
@@ -330,6 +342,12 @@ describe("Cloudflare Worker API", () => {
     assert.equal(body.status, "ok");
     assert.equal(body.data_as_of, "2026-03-10");
     assert.equal(body.filings_scanned, 42);
+    assert.deepEqual(body.reconciliation, {
+      verified_count: 2,
+      excluded_filings_count: 1,
+      non_candidate_count: 39,
+      skipped_count: 0,
+    });
     assert.equal(body.disclaimer, DISCLAIMER);
 
     const emptyRes = await handler.fetch(makeRequest("/health"), {
@@ -375,8 +393,9 @@ describe("Cloudflare Worker API", () => {
       env,
     );
     assert.equal(allRes.status, 200);
-    const allBody = (await allRes.json()) as { count: number };
-    assert.equal(allBody.count, 3);
+    const allBody = (await allRes.json()) as { count: number; filters: { date: string } };
+    assert.equal(allBody.count, 2);
+    assert.equal(allBody.filters.date, "2026-03-10");
 
     const emptyRes = await handler.fetch(
       makeRequest("/v1/verified-buys?date=2026-01-01&min_amount=1000000&limit=10"),
@@ -411,8 +430,15 @@ describe("Cloudflare Worker API", () => {
     // 180 days cutoff is 2025-09-16 -> includes both ACME buys
     const res180 = await handler.fetch(makeRequest("/v1/verified-buys/ACME?days=180"), env);
     assert.equal(res180.status, 200);
-    const body180 = (await res180.json()) as { count: number };
+    const body180 = (await res180.json()) as { count: number; limit: number };
     assert.equal(body180.count, 2);
+    assert.equal(body180.limit, 100);
+
+    const resLimit1 = await handler.fetch(makeRequest("/v1/verified-buys/ACME?days=180&limit=1"), env);
+    assert.equal(resLimit1.status, 200);
+    const bodyLimit1 = (await resLimit1.json()) as { count: number; limit: number };
+    assert.equal(bodyLimit1.count, 1);
+    assert.equal(bodyLimit1.limit, 1);
 
     // Unknown ticker -> 200 empty list + data_as_of
     const emptyTickerRes = await handler.fetch(makeRequest("/v1/verified-buys/ZZZZ?days=90"), env);
@@ -445,6 +471,8 @@ describe("Cloudflare Worker API", () => {
   it("validates invalid query parameters and unknown routes", async () => {
     const badDate = await handler.fetch(makeRequest("/v1/verified-buys?date=2026-02-30"), env);
     assert.equal(badDate.status, 400);
+    const badDateBody = (await badDate.json()) as { disclaimer: string };
+    assert.equal(badDateBody.disclaimer, DISCLAIMER);
 
     const badMin = await handler.fetch(makeRequest("/v1/verified-buys?min_amount=-5"), env);
     assert.equal(badMin.status, 400);
@@ -476,5 +504,6 @@ describe("Cloudflare Worker API", () => {
     assert.equal(thrownRes.status, 500);
     const bodyText = await thrownRes.text();
     assert.equal(bodyText.includes("Simulated D1 connection failure"), false);
+    assert.equal(JSON.parse(bodyText).disclaimer, DISCLAIMER);
   });
 });

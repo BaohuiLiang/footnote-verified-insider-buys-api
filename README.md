@@ -19,7 +19,7 @@ Every scanned Form 4 filing passes through the following deterministic rules:
 2. **Filing-Level Blanket `10b5-1` Footnote Check**: Every footnote and remark in the filing is inspected regardless of whether it is linked via `<footnoteId>` (along with `<aff10b5One>`). Any match excludes the filing with reason `"10b5-1"`.
 3. **Directed Share / IPO Allocation Exclusion**: Footnotes or remarks referencing directed share programs, IPO allocations, reserved share programs, or friends-and-family offerings are excluded (`directed_share_ipo_allocation`).
 4. **Non-Open-Market Purchase Exclusion**: Footnotes or remarks indicating private placements, privately negotiated trades, purchases directly from the issuer, subscription/stock/securities purchase agreements, underwritten/public/registered direct/follow-on/secondary/rights offerings, tender offers, DRIPs, ESPPs, off-market trades, or debt conversions are excluded (`non_open_market_purchase`).
-5. **Suspicious Price Check (`> 30%` Above Day High)**: When daily market high/low ranges are provided for `(ticker, transaction_date)`, any `P` transaction executed strictly more than `30%` above the day high is excluded (`price_above_day_high_30pct`).
+5. **Suspicious Price Check (`> 30%` Above Day High)**: Uses Yahoo Finance Chart API (`query1.finance.yahoo.com/v8/finance/chart`, daily high only, rate-limited and cached per `(ticker, transaction_date)`, named exception to the SEC-only rule; or `--market-ranges` override). Any `P` transaction executed strictly more than `30%` above the day high is excluded (`price_above_day_high_30pct`).
 6. **Dual Security Class Isolation**: Different security classes (for example `Class A Common Stock` and `Class B Common Stock`) are never summed or mixed. Each class is verified and scored independently; if multiple classes survive within a single filing, only the conservative class (lowest score, breaking ties by lower `amount_usd`) is retained in `verified_buys`, while the other surviving class is recorded in `exclusions` (`dual_class_conservative_selection`).
 7. **Boolean Relationship Flags**: SEC XML relationship flags (`isDirector`, `isOfficer`, `isTenPercentOwner`, `isOther`) and `aff10b5One` accept both `"1"` and `"true"` (case-insensitive).
 8. **SEC EDGAR Fair-Access Compliance**:
@@ -28,7 +28,7 @@ Every scanned Form 4 filing passes through the following deterministic rules:
    - Requires a declared SEC-compliant `User-Agent` header (`AppName/Version contact@domain.com`).
    - Enforces a rate limit `<= 10 req/s` (default `8.0 req/s`).
    - Supports atomic JSON checkpoints so interrupted daily scans resume without re-fetching processed accessions.
-   - Fetches complete `{accession}.txt` submissions from `www.sec.gov/Archives/edgar/data/...` and parses the embedded `<ownershipDocument>` XML.
+   - Fetches complete `{accession}.txt` submissions (Form `4` and `4/A` amendments, where `4/A` supersedes the original `4` for the same issuer and insider) from `www.sec.gov/Archives/edgar/data/...` with exponential-backoff retries and per-filing error isolation.
 
 ## Scoring Model (100 Points Total)
 
@@ -54,45 +54,47 @@ X-RapidAPI-Proxy-Secret: <RAPIDAPI_PROXY_SECRET>
 - Missing or invalid secret: `401 Unauthorized`
 - Unconfigured server secret: `500 Internal Server Error`
 - Invalid query parameters or ticker format: `400 Bad Request`
-- Empty result sets: `200 OK` with `"data": []`, `"count": 0`, and `"data_as_of"`
-- Database or unexpected server errors: `5xx` JSON error response (no internal details leaked)
+- Empty result sets: `200 OK` with `"data": []`, `"count": 0`, `"data_as_of"`, and `"disclaimer"`
+- Database or unexpected server errors: `5xx` JSON error response with `"disclaimer"` (no internal details leaked)
+- All responses (including `4xx`/`5xx` errors) include `"disclaimer": "Data verification only, not investment advice."`
 
 ### `GET /health`
 
-Returns service health, the latest filing date present in D1 (`data_as_of`), and the total Form 4 filings scanned for that date (`filings_scanned`, returning `0` when the database is empty).
+Returns service health, the latest filing date present in D1 (`data_as_of`), `filings_scanned` for that date (`0` when empty), and filing-level `reconciliation` counts (`verified_count + excluded_filings_count + non_candidate_count + skipped_count == filings_scanned`).
 
 ### `GET /v1/verified-buys?date=&min_amount=&limit=`
 
 Returns verified open-market Form 4 purchases.
 
-- `date` (optional): Filing date (`YYYY-MM-DD`). Blank or omitted returns latest records across dates.
+- `date` (optional): Filing date (`YYYY-MM-DD`). Blank or omitted defaults to `data_as_of` (latest available filing date).
 - `min_amount` (optional): Minimum USD purchase amount (default `1000000`).
 - `limit` (optional): Integer `1`–`200` (default `50`).
 
-### `GET /v1/verified-buys/{ticker}?days=90`
+### `GET /v1/verified-buys/{ticker}?days=90&limit=100`
 
-Returns verified purchases for a single ticker symbol within a rolling UTC day window.
+Returns verified purchases for a single ticker symbol within a rolling UTC day window (dataset history starts from `2026-12-11` and grows daily via scheduled ingestion).
 
 - `ticker` (path): 1–12 characters (`A-Z`, `0-9`, `.`, `-`), normalized to uppercase.
 - `days` (optional): Integer `1`–`365` (default `90`).
+- `limit` (optional): Integer `1`–`200` (default `100`).
 
 ### `GET /v1/exclusions?date=`
 
-Returns excluded Form 4 filings with machine-readable `reason` (such as `"10b5-1"`, `"directed_share_ipo_allocation"`, `"non_open_market_purchase"`, `"price_above_day_high_30pct"`) and `reason_detail`.
+Returns only code-`P`, `>= USD 1,000,000` candidate classes rejected by footnote, price, or dual-class rules (non-`P` and `< $1M` filings are counted in `non_candidate_count` rather than `exclusions`).
 
-- `date` (optional): Filing date (`YYYY-MM-DD`).
+- `date` (optional): Filing date (`YYYY-MM-DD`). Blank or omitted defaults to `data_as_of` (latest available filing date).
 - `limit` (optional): Integer `1`–`500` (default `100`).
 
 ## Pricing Tiers
 
-Configured RapidAPI plan structure with **hard monthly request caps and no silent overage billing** (data verification only, not investment advice; no SLA or return claims):
+Configured RapidAPI plan structure with **hard monthly request caps and no silent overage billing** (all tiers have access to all endpoints; tier differences are monthly quota limits only; data history starts `2026-12-11` and grows daily; data verification only, not investment advice):
 
 | Tier | Monthly Price (USD) | Hard Monthly Quota | Overage Policy | Included Endpoints |
 | --- | ---: | ---: | --- | --- |
-| **Basic** | $0 | 100 / month | Hard cap (no overage) | `/health`, `/v1/verified-buys` |
-| **Pro** | $25 | 5,000 / month | Hard cap (no overage) | All `/v1/*` endpoints |
-| **Ultra** | $75 | 25,000 / month | Hard cap (no overage) | All `/v1/*` endpoints |
-| **Mega** | $150 | 100,000 / month | Hard cap (no overage) | All `/v1/*` endpoints |
+| **Basic** | $0 | 100 / month | Hard cap (no overage) | All endpoints (`/health`, `/v1/*`) |
+| **Pro** | $25 | 5,000 / month | Hard cap (no overage) | All endpoints (`/health`, `/v1/*`) |
+| **Ultra** | $75 | 25,000 / month | Hard cap (no overage) | All endpoints (`/health`, `/v1/*`) |
+| **Mega** | $150 | 100,000 / month | Hard cap (no overage) | All endpoints (`/health`, `/v1/*`) |
 
 ## Local Usage
 

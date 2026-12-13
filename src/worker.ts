@@ -14,6 +14,8 @@ export const DISCLAIMER = "Data verification only, not investment advice.";
 const DEFAULT_MIN_AMOUNT = 1_000_000;
 const DEFAULT_VERIFIED_LIMIT = 50;
 const MAX_VERIFIED_LIMIT = 200;
+const DEFAULT_TICKER_LIMIT = 100;
+const MAX_TICKER_LIMIT = 200;
 const DEFAULT_EXCLUSIONS_LIMIT = 100;
 const MAX_EXCLUSIONS_LIMIT = 500;
 const DEFAULT_TICKER_DAYS = 90;
@@ -29,12 +31,21 @@ const BASE_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
 };
 
+interface ScanRunSummary {
+  filings_scanned: number;
+  verified_count: number;
+  excluded_filings_count: number;
+  non_candidate_count: number;
+  skipped_count: number;
+}
+
 function jsonResponse(
   body: Record<string, unknown>,
   status = 200,
   extraHeaders?: Record<string, string>,
 ): Response {
-  return new Response(JSON.stringify(body), {
+  const payload = "disclaimer" in body ? body : { ...body, disclaimer: DISCLAIMER };
+  return new Response(JSON.stringify(payload), {
     status,
     headers: {
       ...BASE_HEADERS,
@@ -205,15 +216,31 @@ async function fetchDataAsOf(db: D1Database): Promise<string | null> {
   return row?.data_as_of ?? null;
 }
 
-async function fetchFilingsScanned(db: D1Database, dataAsOf: string | null): Promise<number> {
+async function fetchRunSummary(db: D1Database, dataAsOf: string | null): Promise<ScanRunSummary> {
   if (!dataAsOf) {
-    return 0;
+    return {
+      filings_scanned: 0,
+      verified_count: 0,
+      excluded_filings_count: 0,
+      non_candidate_count: 0,
+      skipped_count: 0,
+    };
   }
   const row = await db
-    .prepare(`SELECT filings_scanned FROM scan_runs WHERE filing_date = ?`)
+    .prepare(
+      `SELECT filings_scanned, verified_count, excluded_filings_count, non_candidate_count, skipped_count
+       FROM scan_runs
+       WHERE filing_date = ?`,
+    )
     .bind(dataAsOf)
-    .first<{ filings_scanned: number }>();
-  return row?.filings_scanned ?? 0;
+    .first<Partial<ScanRunSummary>>();
+  return {
+    filings_scanned: row?.filings_scanned ?? 0,
+    verified_count: row?.verified_count ?? 0,
+    excluded_filings_count: row?.excluded_filings_count ?? 0,
+    non_candidate_count: row?.non_candidate_count ?? 0,
+    skipped_count: row?.skipped_count ?? 0,
+  };
 }
 
 export interface WorkerOptions {
@@ -274,12 +301,18 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
 
         if (pathname === "/health") {
           const dataAsOf = await fetchDataAsOf(env.DB);
-          const filingsScanned = await fetchFilingsScanned(env.DB, dataAsOf);
+          const summary = await fetchRunSummary(env.DB, dataAsOf);
           return jsonResponse({
             status: "ok",
             service: SERVICE_NAME,
             data_as_of: dataAsOf,
-            filings_scanned: filingsScanned,
+            filings_scanned: summary.filings_scanned,
+            reconciliation: {
+              verified_count: summary.verified_count,
+              excluded_filings_count: summary.excluded_filings_count,
+              non_candidate_count: summary.non_candidate_count,
+              skipped_count: summary.skipped_count,
+            },
             disclaimer: DISCLAIMER,
           });
         }
@@ -306,24 +339,31 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
             return jsonResponse({ error: "bad_request", message: parsedLimit.error }, 400);
           }
 
-          const sql = parsedDate.value
-            ? `SELECT * FROM verified_buys
-               WHERE filing_date = ? AND amount_usd >= ?
-               ORDER BY score DESC, amount_usd DESC, id DESC
-               LIMIT ?`
-            : `SELECT * FROM verified_buys
-               WHERE amount_usd >= ?
-               ORDER BY filing_date DESC, score DESC, amount_usd DESC, id DESC
-               LIMIT ?`;
+          const dataAsOf = await fetchDataAsOf(env.DB);
+          const effectiveDate = parsedDate.value ?? dataAsOf;
 
-          const stmt = parsedDate.value
-            ? env.DB.prepare(sql).bind(parsedDate.value, parsedMinAmount.value, parsedLimit.value)
-            : env.DB.prepare(sql).bind(parsedMinAmount.value, parsedLimit.value);
+          if (!effectiveDate) {
+            return jsonResponse({
+              data: [],
+              count: 0,
+              filters: {
+                date: null,
+                min_amount: parsedMinAmount.value,
+                limit: parsedLimit.value,
+              },
+              data_as_of: null,
+              disclaimer: DISCLAIMER,
+            });
+          }
 
-          const [queryResult, dataAsOf] = await Promise.all([
-            stmt.all<VerifiedBuyRow>(),
-            fetchDataAsOf(env.DB),
-          ]);
+          const queryResult = await env.DB.prepare(
+            `SELECT * FROM verified_buys
+             WHERE filing_date = ? AND amount_usd >= ?
+             ORDER BY score DESC, amount_usd DESC, id DESC
+             LIMIT ?`,
+          )
+            .bind(effectiveDate, parsedMinAmount.value, parsedLimit.value)
+            .all<VerifiedBuyRow>();
 
           if (!queryResult.success) {
             return jsonResponse(
@@ -340,7 +380,7 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
             data: items,
             count: items.length,
             filters: {
-              date: parsedDate.value,
+              date: effectiveDate,
               min_amount: parsedMinAmount.value,
               limit: parsedLimit.value,
             },
@@ -389,14 +429,26 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
             return jsonResponse({ error: "bad_request", message: parsedDays.error }, 400);
           }
 
+          const parsedLimit = parseBoundedInt(
+            url.searchParams.get("limit"),
+            "limit",
+            DEFAULT_TICKER_LIMIT,
+            1,
+            MAX_TICKER_LIMIT,
+          );
+          if (parsedLimit.error) {
+            return jsonResponse({ error: "bad_request", message: parsedLimit.error }, 400);
+          }
+
           const cutoffDate = subtractDaysUtc(getNow(), parsedDays.value);
           const [queryResult, dataAsOf] = await Promise.all([
             env.DB.prepare(
               `SELECT * FROM verified_buys
                WHERE UPPER(ticker) = ? AND filing_date >= ?
-               ORDER BY filing_date DESC, score DESC, amount_usd DESC, id DESC`,
+               ORDER BY filing_date DESC, score DESC, amount_usd DESC, id DESC
+               LIMIT ?`,
             )
-              .bind(decodedTicker, cutoffDate)
+              .bind(decodedTicker, cutoffDate, parsedLimit.value)
               .all<VerifiedBuyRow>(),
             fetchDataAsOf(env.DB),
           ]);
@@ -415,6 +467,7 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
           return jsonResponse({
             ticker: decodedTicker,
             days: parsedDays.value,
+            limit: parsedLimit.value,
             cutoff_date: cutoffDate,
             data: items,
             count: items.length,
@@ -440,23 +493,30 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
             return jsonResponse({ error: "bad_request", message: parsedLimit.error }, 400);
           }
 
-          const sql = parsedDate.value
-            ? `SELECT * FROM exclusions
-               WHERE filing_date = ?
-               ORDER BY id DESC
-               LIMIT ?`
-            : `SELECT * FROM exclusions
-               ORDER BY filing_date DESC, id DESC
-               LIMIT ?`;
+          const dataAsOf = await fetchDataAsOf(env.DB);
+          const effectiveDate = parsedDate.value ?? dataAsOf;
 
-          const stmt = parsedDate.value
-            ? env.DB.prepare(sql).bind(parsedDate.value, parsedLimit.value)
-            : env.DB.prepare(sql).bind(parsedLimit.value);
+          if (!effectiveDate) {
+            return jsonResponse({
+              data: [],
+              count: 0,
+              filters: {
+                date: null,
+                limit: parsedLimit.value,
+              },
+              data_as_of: null,
+              disclaimer: DISCLAIMER,
+            });
+          }
 
-          const [queryResult, dataAsOf] = await Promise.all([
-            stmt.all<ExclusionRow>(),
-            fetchDataAsOf(env.DB),
-          ]);
+          const queryResult = await env.DB.prepare(
+            `SELECT * FROM exclusions
+             WHERE filing_date = ?
+             ORDER BY id DESC
+             LIMIT ?`,
+          )
+            .bind(effectiveDate, parsedLimit.value)
+            .all<ExclusionRow>();
 
           if (!queryResult.success) {
             return jsonResponse(
@@ -473,7 +533,7 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
             data: items,
             count: items.length,
             filters: {
-              date: parsedDate.value,
+              date: effectiveDate,
               limit: parsedLimit.value,
             },
             data_as_of: dataAsOf,

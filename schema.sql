@@ -6,6 +6,9 @@ CREATE TABLE IF NOT EXISTS scan_runs (
   filings_scanned INTEGER NOT NULL,
   verified_count INTEGER NOT NULL DEFAULT 0,
   excluded_count INTEGER NOT NULL DEFAULT 0,
+  excluded_filings_count INTEGER NOT NULL DEFAULT 0,
+  non_candidate_count INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
   scanned_at TEXT NOT NULL
 );
 
@@ -59,11 +62,11 @@ CREATE TABLE IF NOT EXISTS exclusions (
   ticker TEXT,
   issuer_cik TEXT,
   issuer_name TEXT,
-  insider_cik TEXT,
+  insider_cik TEXT NOT NULL,
   insider_name TEXT,
-  security_title TEXT,
-  transaction_code TEXT,
-  amount_usd REAL,
+  security_title TEXT NOT NULL,
+  transaction_code TEXT NOT NULL DEFAULT 'P' CHECK (transaction_code = 'P'),
+  amount_usd REAL NOT NULL CHECK (amount_usd >= 1000000),
   reason TEXT NOT NULL,
   reason_detail TEXT NOT NULL,
   source_url TEXT NOT NULL,

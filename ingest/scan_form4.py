@@ -10,7 +10,8 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import re
 import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import xml.etree.ElementTree as ET
 
 try:
@@ -31,6 +32,9 @@ except ImportError:  # pragma: no cover - allows offline unit testing without re
 EFTS_SEARCH_URL = "https://efts.sec.gov/LATEST/search-index"
 SEC_ARCHIVES_BASE = "https://www.sec.gov/Archives/edgar/data"
 ALLOWED_SEC_HOSTS = frozenset({"efts.sec.gov", "www.sec.gov"})
+YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+ALLOWED_YAHOO_HOSTS = frozenset({"query1.finance.yahoo.com"})
+DEFAULT_YAHOO_RATE_LIMIT_RPS = 2.0
 
 MIN_PURCHASE_USD = 1_000_000.0
 MAX_PRICE_ABOVE_DAY_HIGH_RATIO = 1.30
@@ -97,6 +101,18 @@ NON_OPEN_MARKET_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\boff[- ]market\b", re.IGNORECASE),
     re.compile(r"\bnon[- ]open[- ]market\b", re.IGNORECASE),
     re.compile(r"\bnot\s+(?:an?\s+)?open[- ]market\b", re.IGNORECASE),
+    re.compile(r"\bexercise\s+of\s+(?:warrants?|options?|rights?)\b", re.IGNORECASE),
+    re.compile(r"\bwarrant\s+exercise\b", re.IGNORECASE),
+    re.compile(r"\bconversion\s+of\s+(?:preferred|convertible|notes?|debentures?)\b", re.IGNORECASE),
+    re.compile(r"\b(?:share\s+|stock\s+)?exchange\s+agreement\b", re.IGNORECASE),
+    re.compile(r"\bbackstop\s+(?:agreement|commitment|purchase)\b", re.IGNORECASE),
+    re.compile(r"\bforward\s+purchase\s+agreement\b", re.IGNORECASE),
+    re.compile(r"\bat\s+a\s+fixed\s+price\b", re.IGNORECASE),
+)
+
+NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:not|no|never|neither|without|other\s+than|does\s+not\s+constitute|was\s+not)\b[^.;\n]{0,55}$",
+    re.IGNORECASE,
 )
 
 XML_UNSAFE_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -151,6 +167,7 @@ class ParsedForm4:
     footnotes: Dict[str, str]
     remarks: str
     aff_10b5_one: bool
+    form_type: str = "4"
 
 
 @dataclass(frozen=True)
@@ -344,21 +361,41 @@ class EdgarClient:
             )
             self._session = sess
 
-    def _get(self, url: str, params: Optional[Mapping[str, Any]] = None) -> Any:
+    def _get(
+        self,
+        url: str,
+        params: Optional[Mapping[str, Any]] = None,
+        max_retries: int = 3,
+        backoff_base: float = 0.5,
+    ) -> Any:
         assert_sec_url(url)
-        self.rate_limiter.wait()
         headers = {
             "User-Agent": self.user_agent,
             "Accept-Encoding": "gzip, deflate",
         }
-        response = self._session.get(
-            url,
-            params=params,
-            headers=headers,
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
-        return response
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_retries + 1):
+            self.rate_limiter.wait()
+            try:
+                response = self._session.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                )
+                status = getattr(response, "status_code", 200)
+                if status in (429, 500, 502, 503, 504) and attempt < max_retries:
+                    time.sleep(backoff_base * (2 ** attempt))
+                    continue
+                response.raise_for_status()
+                return response
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= max_retries:
+                    raise
+                time.sleep(backoff_base * (2 ** attempt))
+        assert last_exc is not None
+        raise last_exc
 
     def search_form4_filings(
         self,
@@ -443,6 +480,101 @@ class EdgarClient:
         response = self._get(filing.source_url)
         return response.text
 
+
+
+
+class YahooChartClient:
+    """Rate-limited, cached Yahoo Finance Chart API client (daily high only; named exception)."""
+
+    def __init__(
+        self,
+        user_agent: str = "Mozilla/5.0 (compatible; AlphaHiveResearch/1.0)",
+        rate_limit_rps: float = DEFAULT_YAHOO_RATE_LIMIT_RPS,
+        timeout_seconds: float = 15.0,
+        cache_path: Optional[Path] = None,
+        session: Optional[Any] = None,
+        rate_limiter: Optional[RateLimiter] = None,
+    ) -> None:
+        self.user_agent = user_agent
+        self.timeout_seconds = timeout_seconds
+        self.cache_path = cache_path
+        self.rate_limiter = rate_limiter or RateLimiter(rate_limit_rps)
+        self._cache: Dict[str, Optional[float]] = {}
+        if cache_path is not None and cache_path.exists():
+            try:
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k, v in loaded.items():
+                        self._cache[str(k)] = float(v) if isinstance(v, (int, float)) and math.isfinite(v) and v > 0 else None
+            except Exception:
+                pass
+        if session is not None:
+            self._session = session
+        else:
+            if requests is None:  # pragma: no cover
+                raise RuntimeError("The 'requests' package is required for live Yahoo Chart requests.")
+            self._session = requests.Session()
+
+    def _save_cache(self) -> None:
+        if self.cache_path is None:
+            return
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.cache_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self._cache, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.cache_path)
+
+    def get_day_high(self, ticker: str, tx_date: str) -> Optional[float]:
+        ticker_clean = (ticker or "").strip().upper()
+        if not ticker_clean or not tx_date:
+            return None
+        cache_key = f"{ticker_clean}:{tx_date}"
+        if cache_key in self._cache:
+            return self._cache[cache_key]
+
+        try:
+            dt = datetime.strptime(tx_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+        period1 = int((dt - timedelta(days=2)).timestamp())
+        period2 = int((dt + timedelta(days=2)).timestamp())
+        url = YAHOO_CHART_URL.format(ticker=quote(ticker_clean, safe=".-"))
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.netloc not in ALLOWED_YAHOO_HOSTS:
+            return None
+
+        day_high: Optional[float] = None
+        try:
+            self.rate_limiter.wait()
+            resp = self._session.get(
+                url,
+                params={"period1": period1, "period2": period2, "interval": "1d"},
+                headers={"User-Agent": self.user_agent, "Accept": "application/json"},
+                timeout=self.timeout_seconds,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            results = (payload.get("chart") or {}).get("result") or []
+            if results:
+                res0 = results[0]
+                timestamps = res0.get("timestamp") or []
+                quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0]
+                highs = quotes.get("high") or []
+                ny_tz = ZoneInfo("America/New_York")
+                for ts, h in zip(timestamps, highs):
+                    if ts is None or not isinstance(h, (int, float)) or not math.isfinite(h) or h <= 0:
+                        continue
+                    bar_date_ny = datetime.fromtimestamp(int(ts), tz=ny_tz).strftime("%Y-%m-%d")
+                    bar_date_utc = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+                    if bar_date_ny == tx_date or bar_date_utc == tx_date:
+                        day_high = float(h)
+                        break
+        except Exception:
+            day_high = None
+
+        self._cache[cache_key] = day_high
+        self._save_cache()
+        return day_high
 
 def parse_efts_hit(hit: Mapping[str, Any], default_date: str) -> Optional[FilingSummary]:
     source = hit.get("_source") or {}
@@ -565,6 +697,7 @@ def parse_form4_xml(
     issuer_name = _find_text(root, "issuer/issuerName")
     ticker = _find_text(root, "issuer/issuerTradingSymbol").upper()
     aff_10b5_one = parse_sec_bool(_find_text(root, "aff10b5One"))
+    form_type = (_find_text(root, "documentType") or "4").strip().upper()
     remarks = _find_text(root, "remarks")
 
     owners: List[ReportingOwner] = []
@@ -638,11 +771,17 @@ def parse_form4_xml(
         footnotes=footnotes,
         remarks=remarks,
         aff_10b5_one=aff_10b5_one,
+        form_type=form_type,
     )
 
 
 def normalize_security_class(security_title: str) -> str:
     return " ".join(security_title.strip().lower().split())
+
+
+def _is_negated(text: str, start_idx: int) -> bool:
+    prefix = text[max(0, start_idx - 80):start_idx]
+    return bool(NEGATION_PREFIX_RE.search(prefix))
 
 
 def _match_patterns(
@@ -653,14 +792,14 @@ def _match_patterns(
     """Scan all footnotes (even unlinked) and remarks against regex patterns."""
     for fn_id, text in footnotes.items():
         for pattern in patterns:
-            match = pattern.search(text)
-            if match:
-                return fn_id, match.group(0)
+            for match in pattern.finditer(text):
+                if not _is_negated(text, match.start()):
+                    return fn_id, match.group(0)
     if remarks:
         for pattern in patterns:
-            match = pattern.search(remarks)
-            if match:
-                return "remarks", match.group(0)
+            for match in pattern.finditer(remarks):
+                if not _is_negated(remarks, match.start()):
+                    return "remarks", match.group(0)
     return None
 
 
@@ -816,6 +955,7 @@ def verify_form4_filing(
     filing: ParsedForm4,
     market_ranges: Optional[Mapping[Any, Any]] = None,
     verified_at: Optional[str] = None,
+    yahoo_client: Optional[YahooChartClient] = None,
 ) -> Tuple[List[VerifiedBuy], List[Exclusion]]:
     """Apply frozen verification rules 1-7 to a parsed Form 4 filing."""
     timestamp = verified_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -849,19 +989,6 @@ def verify_form4_filing(
     # Rule 1a: Transaction code P only
     p_transactions = [tx for tx in filing.transactions if tx.transaction_code == "P"]
     if not p_transactions:
-        codes = sorted({tx.transaction_code for tx in filing.transactions if tx.transaction_code})
-        detail = (
-            f"No transaction code P found (codes present: {', '.join(codes)})."
-            if codes
-            else "No non-derivative transactions with code P found."
-        )
-        exclusions.append(
-            make_exclusion(
-                reason=REASON_NON_P_TRANSACTION,
-                detail=detail,
-                tx_code=codes[0] if codes else None,
-            )
-        )
         return [], exclusions
 
     # Rule 6: Group strictly by security class; dual security classes are never mixed
@@ -885,14 +1012,6 @@ def verify_form4_filing(
             or tx.price_per_share <= 0
             for tx in txs
         ):
-            exclusions.append(
-                make_exclusion(
-                    reason=REASON_MISSING_PRICE_OR_SHARES,
-                    detail=f"Security class '{sec_title}' contains code P row without positive shares and price.",
-                    security_title=sec_title,
-                    tx_code="P",
-                )
-            )
             continue
 
         total_shares = sum(float(tx.shares) for tx in txs)  # type: ignore[arg-type]
@@ -906,18 +1025,6 @@ def verify_form4_filing(
         ownership_nature = "D" if "D" in ownership_natures else "I"
 
         if amount_usd < MIN_PURCHASE_USD - 1e-9:
-            exclusions.append(
-                make_exclusion(
-                    reason=REASON_BELOW_MIN_AMOUNT,
-                    detail=(
-                        f"Security class '{sec_title}' total purchase USD {amount_usd:,.2f} "
-                        f"is below minimum USD {MIN_PURCHASE_USD:,.0f}."
-                    ),
-                    security_title=sec_title,
-                    tx_code="P",
-                    amount_usd=amount_usd,
-                )
-            )
             continue
 
         class_summaries.append(
@@ -997,6 +1104,8 @@ def verify_form4_filing(
 
         for tx in summary["transactions"]:
             day_high = _lookup_day_high(market_ranges, filing.ticker, tx.transaction_date)
+            if day_high is None and market_ranges is None and yahoo_client is not None:
+                day_high = yahoo_client.get_day_high(filing.ticker, tx.transaction_date)
             if day_high is not None:
                 tx_price = float(tx.price_per_share)
                 if tx_price > day_high:
@@ -1227,6 +1336,9 @@ def render_d1_sql(
     filing_date: Optional[str] = None,
     filings_scanned: Optional[int] = None,
     scanned_at: Optional[str] = None,
+    excluded_filings_count: Optional[int] = None,
+    non_candidate_count: int = 0,
+    skipped_count: int = 0,
 ) -> str:
     """Generate standalone D1-compatible INSERT OR REPLACE statements."""
     lines: List[str] = [
@@ -1237,17 +1349,23 @@ def render_d1_sql(
 
     if filing_date is not None and filings_scanned is not None:
         ts = scanned_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        verified_filings = {b.accession_number for b in verified_buys}
+        excl_filings = excluded_filings_count if excluded_filings_count is not None else len({e.accession_number for e in exclusions} - verified_filings)
         run_values = [
             filing_date,
             int(filings_scanned),
             len(verified_buys),
             len(exclusions),
+            int(excl_filings),
+            int(non_candidate_count),
+            int(skipped_count),
             ts,
         ]
         rendered_run = ", ".join(sql_literal(v) for v in run_values)
         lines.append(
             "INSERT OR REPLACE INTO scan_runs ("
-            "filing_date, filings_scanned, verified_count, excluded_count, scanned_at"
+            "filing_date, filings_scanned, verified_count, excluded_count, "
+            "excluded_filings_count, non_candidate_count, skipped_count, scanned_at"
             f") VALUES ({rendered_run});"
         )
 
@@ -1330,6 +1448,9 @@ def write_outputs(
     verified_buys: Sequence[VerifiedBuy],
     exclusions: Sequence[Exclusion],
     total_filings: int,
+    excluded_filings_count: int = 0,
+    non_candidate_count: int = 0,
+    skipped_count: int = 0,
 ) -> Tuple[Path, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     json_path = output_dir / f"form4_{filing_date}.json"
@@ -1343,6 +1464,9 @@ def write_outputs(
             "total_filings_scanned": total_filings,
             "verified_count": len(verified_buys),
             "excluded_count": len(exclusions),
+            "excluded_filings_count": excluded_filings_count,
+            "non_candidate_count": non_candidate_count,
+            "skipped_count": skipped_count,
         },
         "verified_buys": [_verified_buy_to_dict(b) for b in verified_buys],
         "exclusions": [asdict(e) for e in exclusions],
@@ -1362,6 +1486,9 @@ def write_outputs(
             filing_date=filing_date,
             filings_scanned=total_filings,
             scanned_at=scanned_at,
+            excluded_filings_count=excluded_filings_count,
+            non_candidate_count=non_candidate_count,
+            skipped_count=skipped_count,
         ),
         encoding="utf-8",
     )
@@ -1376,13 +1503,22 @@ def scan_date(
     output_dir: Path,
     state_path: Optional[Path] = None,
     market_ranges: Optional[Mapping[Any, Any]] = None,
+    yahoo_client: Optional[YahooChartClient] = None,
+    enable_yahoo_price_check: bool = True,
 ) -> Dict[str, Any]:
     """Run a complete, resumable scan for a single SEC filing date."""
     validate_iso_date(filing_date)
     resolved_state = state_path or (output_dir / "state" / f"{filing_date}.state.json")
     state = load_scan_state(resolved_state, filing_date)
 
+    if market_ranges is None and yahoo_client is None and enable_yahoo_price_check:
+        yahoo_client = YahooChartClient(
+            cache_path=output_dir / "state" / "yahoo_chart_cache.json"
+        )
+
     processed = set(state.get("processed_accessions", []))
+    skipped_accessions = set(state.get("skipped_accessions", []))
+    amended_pairs = set(tuple(pair) for pair in state.get("amended_pairs", []))
     verified_buys = [_verified_buy_from_dict(d) for d in state.get("verified_buys", [])]
     exclusions = [_exclusion_from_dict(d) for d in state.get("exclusions", [])]
 
@@ -1392,17 +1528,42 @@ def scan_date(
         if summary.accession_number in processed:
             continue
 
-        submission_txt = client.fetch_accession_txt(summary)
-        xml_text = extract_form4_xml(submission_txt)
-        parsed = parse_form4_xml(
-            xml_text=xml_text,
-            accession_number=summary.accession_number,
-            filing_date=summary.filing_date,
-            source_url=summary.source_url,
-        )
-        buys, excls = verify_form4_filing(parsed, market_ranges=market_ranges)
-        verified_buys.extend(buys)
-        exclusions.extend(excls)
+        try:
+            submission_txt = client.fetch_accession_txt(summary)
+            xml_text = extract_form4_xml(submission_txt)
+            parsed = parse_form4_xml(
+                xml_text=xml_text,
+                accession_number=summary.accession_number,
+                filing_date=summary.filing_date,
+                source_url=summary.source_url,
+            )
+            if parsed.form_type == "4/A":
+                primary_owner = _select_primary_owner(parsed.owners)
+                pair = (parsed.issuer_cik, primary_owner.cik)
+                amended_pairs.add(pair)
+                verified_buys = [
+                    b for b in verified_buys
+                    if (b.issuer_cik, b.insider_cik) != pair
+                ]
+                exclusions = [
+                    e for e in exclusions
+                    if (e.issuer_cik, e.insider_cik) != pair
+                ]
+            buys, excls = verify_form4_filing(
+                parsed,
+                market_ranges=market_ranges,
+                yahoo_client=yahoo_client,
+            )
+            if parsed.form_type != "4/A":
+                primary_owner = _select_primary_owner(parsed.owners)
+                if (parsed.issuer_cik, primary_owner.cik) in amended_pairs:
+                    buys = []
+                    excls = []
+            verified_buys.extend(buys)
+            exclusions.extend(excls)
+        except (ValueError, ET.ParseError) if requests is None else (ValueError, ET.ParseError, requests.RequestException):
+            skipped_accessions.add(summary.accession_number)
+
         processed.add(summary.accession_number)
 
         save_scan_state(
@@ -1410,6 +1571,8 @@ def scan_date(
             {
                 "filing_date": filing_date,
                 "processed_accessions": sorted(processed),
+                "skipped_accessions": sorted(skipped_accessions),
+                "amended_pairs": sorted([list(p) for p in amended_pairs]),
                 "verified_buys": [_verified_buy_to_dict(b) for b in verified_buys],
                 "exclusions": [asdict(e) for e in exclusions],
             },
@@ -1417,12 +1580,29 @@ def scan_date(
 
     apply_cluster_scores(verified_buys)
     verified_buys.sort(key=lambda b: (-b.score, -b.amount_usd, b.accession_number))
+
+    verified_filings = {b.accession_number for b in verified_buys}
+    excluded_filings = {e.accession_number for e in exclusions} - verified_filings
+    excluded_filings_count = len(excluded_filings)
+    skipped_count = len(skipped_accessions)
+    non_candidate_count = max(
+        0,
+        len(filings) - len(verified_filings) - excluded_filings_count - skipped_count,
+    )
+    reconciles = (
+        len(verified_filings) + excluded_filings_count + non_candidate_count + skipped_count
+        == len(filings)
+    )
+
     json_path, sql_path = write_outputs(
         output_dir=output_dir,
         filing_date=filing_date,
         verified_buys=verified_buys,
         exclusions=exclusions,
         total_filings=len(filings),
+        excluded_filings_count=excluded_filings_count,
+        non_candidate_count=non_candidate_count,
+        skipped_count=skipped_count,
     )
 
     return {
@@ -1431,6 +1611,10 @@ def scan_date(
         "total_filings": len(filings),
         "verified_count": len(verified_buys),
         "excluded_count": len(exclusions),
+        "excluded_filings_count": excluded_filings_count,
+        "non_candidate_count": non_candidate_count,
+        "skipped_count": skipped_count,
+        "reconciles": reconciles,
         "json_path": str(json_path),
         "sql_path": str(sql_path),
         "state_path": str(resolved_state),
@@ -1484,6 +1668,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_SEC_RATE_LIMIT_RPS,
         help="Max requests per second to SEC EDGAR (must be <= 10.0, default: 8.0).",
     )
+    parser.add_argument(
+        "--no-yahoo-price-check",
+        action="store_true",
+        help="Disable Yahoo Finance Chart API daily-high lookup (Rule 5).",
+    )
     return parser
 
 
@@ -1501,6 +1690,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_dir=args.output_dir,
         state_path=args.state_file,
         market_ranges=market_ranges,
+        enable_yahoo_price_check=not args.no_yahoo_price_check,
     )
     print(json.dumps(result, indent=2))
     return 0

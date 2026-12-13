@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional
 from ingest.scan_form4 import (
     CompletenessError,
     EdgarClient,
+    YahooChartClient,
     FilingSummary,
     REASON_10B5_1,
     REASON_BELOW_MIN_AMOUNT,
@@ -109,16 +110,13 @@ class TestVerificationRules(unittest.TestCase):
         parsed = load_fixture_parsed("form4_non_p_sale.txt", "0000950170-26-001002")
         buys, excls = verify_form4_filing(parsed)
         self.assertEqual(len(buys), 0)
-        self.assertEqual(len(excls), 1)
-        self.assertEqual(excls[0].reason, REASON_NON_P_TRANSACTION)
+        self.assertEqual(len(excls), 0)
 
     def test_rule_1_below_1m_excluded(self) -> None:
         parsed = load_fixture_parsed("form4_below_1m.txt", "0000950170-26-001003")
         buys, excls = verify_form4_filing(parsed)
         self.assertEqual(len(buys), 0)
-        self.assertEqual(len(excls), 1)
-        self.assertEqual(excls[0].reason, REASON_BELOW_MIN_AMOUNT)
-        self.assertEqual(excls[0].amount_usd, 999_500.0)
+        self.assertEqual(len(excls), 0)
 
     def test_rule_2_unlinked_blanket_10b5_1_footnote_excluded(self) -> None:
         parsed = load_fixture_parsed("form4_unlinked_10b5_1.txt", "0000950170-26-001004")
@@ -181,8 +179,7 @@ class TestVerificationRules(unittest.TestCase):
         # Class A ($600k) + Class B ($600k) = $1.2M combined, but classes are NEVER mixed
         buys, excls = verify_form4_filing(parsed)
         self.assertEqual(len(buys), 0)
-        self.assertEqual(len(excls), 2)
-        self.assertTrue(all(e.reason == REASON_BELOW_MIN_AMOUNT for e in excls))
+        self.assertEqual(len(excls), 0)
 
     def test_rule_6_dual_security_classes_never_mixed_scores_conservative_class(self) -> None:
         parsed = load_fixture_parsed("form4_dual_class_both_above_1m.txt", "0000950170-26-001007")
@@ -395,11 +392,11 @@ class TestRule8EdgarAccessAndPipeline(unittest.TestCase):
                 conn.executescript(SCHEMA_SQL_PATH.read_text(encoding="utf-8"))
                 conn.executescript(Path(summary["sql_path"]).read_text(encoding="utf-8"))
                 scan_run_rows = conn.execute(
-                    "SELECT filing_date, filings_scanned, verified_count, excluded_count FROM scan_runs"
+                    "SELECT filing_date, filings_scanned, verified_count, excluded_count, excluded_filings_count, non_candidate_count, skipped_count FROM scan_runs"
                 ).fetchall()
                 verified_rows = conn.execute("SELECT ticker, amount_usd, score FROM verified_buys").fetchall()
                 excl_rows = conn.execute("SELECT ticker, reason FROM exclusions").fetchall()
-                self.assertEqual(scan_run_rows, [("2026-03-10", 2, 1, 1)])
+                self.assertEqual(scan_run_rows, [("2026-03-10", 2, 1, 1, 1, 0, 0)])
                 self.assertEqual(verified_rows, [("ACME", 2500000.0, 70)])
                 self.assertEqual(excl_rows, [("DLTA", REASON_10B5_1)])
             finally:
@@ -435,6 +432,51 @@ class TestRule8EdgarAccessAndPipeline(unittest.TestCase):
         with self.assertRaises(ValueError):
             extract_form4_xml("<!DOCTYPE foo><ownershipDocument></ownershipDocument>")
 
+
+
+    def test_negation_prefix_and_yahoo_chart_day_high_and_reconciliation(self) -> None:
+        txt = (FIXTURES_DIR / "form4_valid_buy.txt").read_text(encoding="utf-8")
+        negated_txt = txt.replace(
+            "<footnotes>",
+            '<footnotes><footnote id="F1">Purchase was not made pursuant to a Rule 10b5-1 trading plan.</footnote>',
+        )
+        parsed = parse_form4_xml(
+            extract_form4_xml(negated_txt),
+            accession_number="0000950170-26-001088",
+            filing_date="2026-03-10",
+            source_url=build_accession_txt_url("0001000001", "0000950170-26-001088"),
+        )
+        # Mock Yahoo Chart API returning day high $38.00 -> $50.00 buy is >30% above day high
+        yahoo_payload = {
+            "chart": {
+                "result": [
+                    {
+                        "timestamp": [1773072000],  # 2026-03-09 UTC
+                        "indicators": {"quote": [{"high": [38.00]}]},
+                    }
+                ]
+            }
+        }
+        class DummyResp:
+            status_code = 200
+            def raise_for_status(self) -> None:
+                return None
+            def json(self) -> dict:
+                return yahoo_payload
+        class DummySess:
+            def get(self, *args, **kwargs):
+                return DummyResp()
+
+        yahoo = YahooChartClient(session=DummySess(), rate_limiter=RateLimiter(10.0))
+        # First verify without Yahoo -> negation prevents false-positive 10b5-1 exclusion
+        buys_ok, excls_ok = verify_form4_filing(parsed)
+        self.assertEqual(len(buys_ok), 1)
+        self.assertEqual(len(excls_ok), 0)
+        # Now verify with Yahoo day high $38.00 -> excluded as price_above_day_high_30pct
+        buys_excl, excls_price = verify_form4_filing(parsed, yahoo_client=yahoo)
+        self.assertEqual(len(buys_excl), 0)
+        self.assertEqual(len(excls_price), 1)
+        self.assertEqual(excls_price[0].reason, REASON_PRICE_SUSPICIOUS)
 
 if __name__ == "__main__":
     unittest.main()
