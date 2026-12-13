@@ -1,0 +1,81 @@
+name: Daily SEC Form 4 Ingestion
+
+on:
+  schedule:
+    # 05:00 UTC Tue-Sat = 00:00 EST / 01:00 EDT Tue-Sat (after EDGAR evening cutoff for Mon-Fri filing days)
+    - cron: "0 5 * * 2-6"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Optional filing date (YYYY-MM-DD). Defaults to previous US/Eastern day."
+        required: false
+        default: ""
+
+jobs:
+  ingest-and-import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          npm ci --no-audit --no-fund
+
+      - name: Determine target filing date (US/Eastern)
+        id: target
+        run: |
+          if [ -n "${{ github.event.inputs.date }}" ]; then
+            FILING_DATE="${{ github.event.inputs.date }}"
+          else
+            FILING_DATE="$(TZ=America/New_York date -d 'yesterday' +%Y-%m-%d)"
+          fi
+          echo "filing_date=$FILING_DATE" >> "$GITHUB_OUTPUT"
+          echo "Target filing date: $FILING_DATE"
+
+      - name: Run SEC EDGAR Form 4 scan with Yahoo daily-high verification
+        id: scan
+        run: |
+          python3 ingest/scan_form4.py \
+            --date "${{ steps.target.outputs.filing_date }}" \
+            --user-agent "AlphaHiveResearch/1.0 (contact@alphahive.top)" \
+            --output-dir output \
+            --rate-limit 8.0 | tee scan_result.json
+
+          python3 - << 'EOF'
+          import json, sys
+          with open("scan_result.json", "r", encoding="utf-8") as fh:
+              res = json.load(fh)
+          if res["total_filings"] != res["total_efts_hits"]:
+              sys.exit(f"Completeness mismatch: total_filings={res['total_filings']} != total_efts_hits={res['total_efts_hits']}")
+          if not res.get("reconciles"):
+              sys.exit(f"Reconciliation failed: {res}")
+          print(
+              f"Verified scan: filings_scanned={res['total_filings']}, "
+              f"verified={res['verified_count']}, excluded_filings={res['excluded_filings_count']}, "
+              f"non_candidate={res['non_candidate_count']}, skipped={res['skipped_count']}"
+          )
+          EOF
+
+      - name: Import schema and daily SQL into Cloudflare D1
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID repository secret." >&2
+            exit 1
+          fi
+          npx wrangler d1 execute footnote-verified-insider-buys --remote --file=schema.sql --yes
+          npx wrangler d1 execute footnote-verified-insider-buys --remote --file="output/form4_${{ steps.target.outputs.filing_date }}.sql" --yes
