@@ -28,6 +28,8 @@ export interface D1Database {
 export interface Env {
   DB: D1Database;
   RAPIDAPI_PROXY_SECRET?: string;
+  AGENT_MARKET_TOKEN?: string;
+  NEAR_WEBHOOK_SECRET?: string;
 }
 
 export interface ExecutionContext {

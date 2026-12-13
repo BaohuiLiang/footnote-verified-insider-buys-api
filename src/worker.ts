@@ -20,6 +20,7 @@ const DEFAULT_EXCLUSIONS_LIMIT = 100;
 const MAX_EXCLUSIONS_LIMIT = 500;
 const DEFAULT_TICKER_DAYS = 90;
 const MAX_TICKER_DAYS = 365;
+const NEAR_REPORT_LIMIT = 15;
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TICKER_RE = /^[A-Z0-9.-]{1,12}$/;
@@ -37,6 +38,22 @@ interface ScanRunSummary {
   excluded_filings_count: number;
   non_candidate_count: number;
   skipped_count: number;
+}
+
+interface NearWebhookPayload {
+  task_id?: unknown;
+  ticker?: unknown;
+  date?: unknown;
+  days?: unknown;
+  min_amount?: unknown;
+  limit?: unknown;
+  input?: {
+    ticker?: unknown;
+    date?: unknown;
+    days?: unknown;
+    min_amount?: unknown;
+    limit?: unknown;
+  };
 }
 
 function jsonResponse(
@@ -66,6 +83,42 @@ function timingSafeEqual(a: string, b: string): boolean {
     diff |= aByte ^ bByte;
   }
   return diff === 0;
+}
+
+function extractBearerToken(headerValue: string | null): string | null {
+  if (!headerValue) {
+    return null;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(headerValue.trim());
+  if (!match || !match[1]) {
+    return null;
+  }
+  return match[1].trim();
+}
+
+async function computeHmacSha256Hex(secret: string, body: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sigBuffer = await globalThis.crypto.subtle.sign("HMAC", key, encoder.encode(body));
+  const bytes = new Uint8Array(sigBuffer);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function normalizeSignatureHeader(rawHeader: string | null): string | null {
+  if (!rawHeader) {
+    return null;
+  }
+  const trimmed = rawHeader.trim().toLowerCase();
+  if (!trimmed) {
+    return null;
+  }
+  return trimmed.startsWith("sha256=") ? trimmed.slice("sha256=".length) : trimmed;
 }
 
 function parseIsoDate(raw: string | null): { value: string | null; error?: string } {
@@ -201,6 +254,61 @@ function toExclusionDTO(row: ExclusionRow): ExclusionDTO {
   };
 }
 
+function formatUsd(amount: number | null): string {
+  if (amount === null || !Number.isFinite(amount)) {
+    return "N/A";
+  }
+  return `$${Math.round(amount).toLocaleString("en-US")}`;
+}
+
+function buildNearAuditMarkdown(params: {
+  ticker: string | null;
+  dataAsOf: string | null;
+  effectiveDate: string | null;
+  days: number;
+  summary: ScanRunSummary;
+  verifiedBuys: VerifiedBuyDTO[];
+  exclusions: ExclusionDTO[];
+}): string {
+  const scope = params.ticker
+    ? `Ticker \`${params.ticker}\` (last ${params.days} days)`
+    : `Market-wide scan (${params.effectiveDate ?? "no data"})`;
+
+  const lines: string[] = [
+    `# SEC Form 4 Footnote Audit Report`,
+    `- **Scope:** ${scope}`,
+    `- **Data As Of:** ${params.dataAsOf ?? "N/A"}`,
+    `- **Latest Scan Reconciliation:** ${params.summary.filings_scanned} filings scanned (${params.summary.verified_count} verified, ${params.summary.excluded_filings_count} excluded, ${params.summary.non_candidate_count} non-candidate, ${params.summary.skipped_count} skipped)`,
+    "",
+    `## Verified Open-Market Buys (${params.verifiedBuys.length})`,
+  ];
+
+  if (params.verifiedBuys.length === 0) {
+    lines.push("No footnote-verified open-market buys matched the requested scope.");
+  } else {
+    for (const item of params.verifiedBuys) {
+      const title = item.insider_title ? ` (${item.insider_title})` : "";
+      lines.push(
+        `- **${item.ticker}** | ${item.filing_date} | ${item.insider_name}${title} | ${formatUsd(item.amount_usd)} (${item.shares.toLocaleString("en-US")} sh @ $${item.price_per_share}) | Score: ${item.score}/100 | [SEC Filing](${item.source_url})`,
+      );
+    }
+  }
+
+  lines.push("", `## Footnote Exclusions (${params.exclusions.length})`);
+  if (params.exclusions.length === 0) {
+    lines.push("No footnote exclusions matched the requested scope.");
+  } else {
+    for (const ex of params.exclusions) {
+      lines.push(
+        `- **${ex.ticker ?? "N/A"}** | ${ex.filing_date} | \`${ex.reason}\` | ${ex.reason_detail} | [SEC Filing](${ex.source_url})`,
+      );
+    }
+  }
+
+  lines.push("", `> ${DISCLAIMER}`);
+  return lines.join("\n");
+}
+
 async function fetchDataAsOf(db: D1Database): Promise<string | null> {
   const row = await db
     .prepare(
@@ -253,6 +361,234 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
   return {
     async fetch(request: Request, env: Env): Promise<Response> {
       try {
+        const url = new URL(request.url);
+        const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
+        if (pathname === "/near/webhook") {
+          if (request.method !== "POST") {
+            return jsonResponse(
+              {
+                error: "method_not_allowed",
+                message: "NEAR webhook requires POST requests.",
+              },
+              405,
+              { Allow: "POST" },
+            );
+          }
+
+          const webhookSecret = env.NEAR_WEBHOOK_SECRET?.trim() ?? "";
+          if (!webhookSecret) {
+            return jsonResponse(
+              {
+                error: "service_misconfigured",
+                message: "NEAR webhook authentication is not configured.",
+              },
+              500,
+            );
+          }
+
+          const providedSig = normalizeSignatureHeader(
+            request.headers.get("X-NEAR-Signature") ??
+              request.headers.get("X-Signature") ??
+              request.headers.get("X-Hub-Signature-256"),
+          );
+          if (!providedSig) {
+            return jsonResponse(
+              {
+                error: "unauthorized",
+                message: "Missing or invalid webhook HMAC-SHA256 signature.",
+              },
+              401,
+            );
+          }
+
+          const rawBody = await request.text();
+          const expectedSig = await computeHmacSha256Hex(webhookSecret, rawBody);
+          if (!timingSafeEqual(providedSig, expectedSig)) {
+            return jsonResponse(
+              {
+                error: "unauthorized",
+                message: "Missing or invalid webhook HMAC-SHA256 signature.",
+              },
+              401,
+            );
+          }
+
+          if (!env.DB) {
+            return jsonResponse(
+              {
+                error: "service_unavailable",
+                message: "Database binding is unavailable.",
+              },
+              503,
+            );
+          }
+
+          let payload: NearWebhookPayload = {};
+          if (rawBody.trim() !== "") {
+            try {
+              const parsed = JSON.parse(rawBody) as unknown;
+              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                return jsonResponse(
+                  { error: "bad_request", message: "Webhook payload must be a JSON object." },
+                  400,
+                );
+              }
+              payload = parsed as NearWebhookPayload;
+            } catch {
+              return jsonResponse(
+                { error: "bad_request", message: "Malformed JSON webhook body." },
+                400,
+              );
+            }
+          }
+
+          const rawTicker = payload.ticker ?? payload.input?.ticker;
+          const rawDate = payload.date ?? payload.input?.date;
+          const rawDays = payload.days ?? payload.input?.days;
+          const rawMinAmount = payload.min_amount ?? payload.input?.min_amount;
+          const rawLimit = payload.limit ?? payload.input?.limit;
+          const taskId = typeof payload.task_id === "string" ? payload.task_id : null;
+
+          let normalizedTicker: string | null = null;
+          if (rawTicker !== undefined && rawTicker !== null && String(rawTicker).trim() !== "") {
+            normalizedTicker = String(rawTicker).trim().toUpperCase();
+            if (!TICKER_RE.test(normalizedTicker)) {
+              return jsonResponse(
+                {
+                  error: "bad_request",
+                  message: "Invalid ticker symbol. Expected 1-12 alphanumeric, dot, or hyphen characters.",
+                },
+                400,
+              );
+            }
+          }
+
+          const parsedDate = parseIsoDate(
+            rawDate === undefined || rawDate === null ? null : String(rawDate),
+          );
+          if (parsedDate.error) {
+            return jsonResponse({ error: "bad_request", message: parsedDate.error }, 400);
+          }
+
+          const parsedDays = parseBoundedInt(
+            rawDays === undefined || rawDays === null ? null : String(rawDays),
+            "days",
+            DEFAULT_TICKER_DAYS,
+            1,
+            MAX_TICKER_DAYS,
+          );
+          if (parsedDays.error) {
+            return jsonResponse({ error: "bad_request", message: parsedDays.error }, 400);
+          }
+
+          const parsedMinAmount = parseMinAmount(
+            rawMinAmount === undefined || rawMinAmount === null ? null : String(rawMinAmount),
+          );
+          if (parsedMinAmount.error) {
+            return jsonResponse({ error: "bad_request", message: parsedMinAmount.error }, 400);
+          }
+
+          const parsedLimit = parseBoundedInt(
+            rawLimit === undefined || rawLimit === null ? null : String(rawLimit),
+            "limit",
+            NEAR_REPORT_LIMIT,
+            1,
+            MAX_VERIFIED_LIMIT,
+          );
+          if (parsedLimit.error) {
+            return jsonResponse({ error: "bad_request", message: parsedLimit.error }, 400);
+          }
+
+          const dataAsOf = await fetchDataAsOf(env.DB);
+          const summary = await fetchRunSummary(env.DB, dataAsOf);
+          const effectiveDate = parsedDate.value ?? dataAsOf;
+
+          let verifiedRows: VerifiedBuyRow[] = [];
+          let exclusionRows: ExclusionRow[] = [];
+
+          if (normalizedTicker) {
+            const cutoffDate = subtractDaysUtc(getNow(), parsedDays.value);
+            const [buysRes, exclRes] = await Promise.all([
+              env.DB.prepare(
+                `SELECT * FROM verified_buys
+                 WHERE UPPER(ticker) = ? AND filing_date >= ?
+                 ORDER BY filing_date DESC, score DESC, amount_usd DESC, id DESC
+                 LIMIT ?`,
+              )
+                .bind(normalizedTicker, cutoffDate, parsedLimit.value)
+                .all<VerifiedBuyRow>(),
+              env.DB.prepare(
+                `SELECT * FROM exclusions
+                 WHERE UPPER(ticker) = ? AND filing_date >= ?
+                 ORDER BY filing_date DESC, id DESC
+                 LIMIT ?`,
+              )
+                .bind(normalizedTicker, cutoffDate, parsedLimit.value)
+                .all<ExclusionRow>(),
+            ]);
+            if (!buysRes.success || !exclRes.success) {
+              return jsonResponse(
+                { error: "database_error", message: "Unable to query audit data." },
+                503,
+              );
+            }
+            verifiedRows = buysRes.results ?? [];
+            exclusionRows = exclRes.results ?? [];
+          } else if (effectiveDate) {
+            const [buysRes, exclRes] = await Promise.all([
+              env.DB.prepare(
+                `SELECT * FROM verified_buys
+                 WHERE filing_date = ? AND amount_usd >= ?
+                 ORDER BY score DESC, amount_usd DESC, id DESC
+                 LIMIT ?`,
+              )
+                .bind(effectiveDate, parsedMinAmount.value, parsedLimit.value)
+                .all<VerifiedBuyRow>(),
+              env.DB.prepare(
+                `SELECT * FROM exclusions
+                 WHERE filing_date = ?
+                 ORDER BY id DESC
+                 LIMIT ?`,
+              )
+                .bind(effectiveDate, parsedLimit.value)
+                .all<ExclusionRow>(),
+            ]);
+            if (!buysRes.success || !exclRes.success) {
+              return jsonResponse(
+                { error: "database_error", message: "Unable to query audit data." },
+                503,
+              );
+            }
+            verifiedRows = buysRes.results ?? [];
+            exclusionRows = exclRes.results ?? [];
+          }
+
+          const verifiedBuys = verifiedRows.map(toVerifiedBuyDTO);
+          const exclusions = exclusionRows.map(toExclusionDTO);
+          const reportMarkdown = buildNearAuditMarkdown({
+            ticker: normalizedTicker,
+            dataAsOf,
+            effectiveDate,
+            days: parsedDays.value,
+            summary,
+            verifiedBuys,
+            exclusions,
+          });
+
+          return jsonResponse({
+            status: "ok",
+            task_id: taskId,
+            ticker: normalizedTicker,
+            data_as_of: dataAsOf,
+            summary,
+            verified_buys: verifiedBuys,
+            exclusions,
+            report_markdown: reportMarkdown,
+            disclaimer: DISCLAIMER,
+          });
+        }
+
         if (request.method !== "GET") {
           return jsonResponse(
             {
@@ -264,23 +600,36 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
           );
         }
 
-        const expectedSecret = env.RAPIDAPI_PROXY_SECRET?.trim() ?? "";
-        if (!expectedSecret) {
+        const expectedRapidApiSecret = env.RAPIDAPI_PROXY_SECRET?.trim() ?? "";
+        const expectedAgentToken = env.AGENT_MARKET_TOKEN?.trim() ?? "";
+        if (!expectedRapidApiSecret && !expectedAgentToken) {
           return jsonResponse(
             {
               error: "service_misconfigured",
-              message: "API proxy authentication is not configured.",
+              message: "API authentication is not configured.",
             },
             500,
           );
         }
 
-        const providedSecret = request.headers.get("X-RapidAPI-Proxy-Secret");
-        if (!providedSecret || !timingSafeEqual(providedSecret, expectedSecret)) {
+        const providedRapidApiSecret = request.headers.get("X-RapidAPI-Proxy-Secret");
+        const providedBearerToken = extractBearerToken(request.headers.get("Authorization"));
+
+        const validRapidApi =
+          expectedRapidApiSecret !== "" &&
+          providedRapidApiSecret !== null &&
+          timingSafeEqual(providedRapidApiSecret, expectedRapidApiSecret);
+        const validAgentToken =
+          expectedAgentToken !== "" &&
+          providedBearerToken !== null &&
+          timingSafeEqual(providedBearerToken, expectedAgentToken);
+
+        if (!validRapidApi && !validAgentToken) {
           return jsonResponse(
             {
               error: "unauthorized",
-              message: "Missing or invalid X-RapidAPI-Proxy-Secret header.",
+              message:
+                "Missing or invalid X-RapidAPI-Proxy-Secret or Authorization Bearer token.",
             },
             401,
           );
@@ -295,9 +644,6 @@ export function createWorkerHandler(options: WorkerOptions = {}): WorkerHandler 
             503,
           );
         }
-
-        const url = new URL(request.url);
-        const pathname = url.pathname.replace(/\/+$/, "") || "/";
 
         if (pathname === "/health") {
           const dataAsOf = await fetchDataAsOf(env.DB);

@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+if (!globalThis.crypto) {
+  Object.defineProperty(globalThis, "crypto", { value: crypto.webcrypto });
+}
 import { describe, it } from "node:test";
 import { createWorkerHandler, DISCLAIMER } from "../src/worker.ts";
 import type {
@@ -11,6 +15,8 @@ import type {
 } from "../src/types.ts";
 
 const TEST_SECRET = "test-rapidapi-proxy-secret-value";
+const TEST_AGENT_TOKEN = "test-agent-market-bearer-token";
+const TEST_NEAR_SECRET = "test-near-webhook-hmac-secret";
 
 const FIXTURE_VERIFIED_BUYS: VerifiedBuyRow[] = [
   {
@@ -241,6 +247,14 @@ function createMockD1(options: MockDbOptions = {}): D1Database {
             .slice(0, limit);
         }
 
+        if (normalized.includes("FROM exclusions WHERE UPPER(ticker) = ? AND filing_date >= ?")) {
+          const [ticker, cutoff, limit] = boundValues as [string, string, number];
+          return exclusions
+            .filter((r) => (r.ticker ?? "").toUpperCase() === ticker && r.filing_date >= cutoff)
+            .sort((a, b) => b.filing_date.localeCompare(a.filing_date) || b.id - a.id)
+            .slice(0, limit);
+        }
+
         if (normalized.includes("FROM exclusions WHERE filing_date = ?")) {
           const [date, limit] = boundValues as [string, number];
           return exclusions
@@ -284,15 +298,44 @@ function createMockD1(options: MockDbOptions = {}): D1Database {
   };
 }
 
-function makeRequest(path: string, options?: { method?: string; secret?: string | null }): Request {
+function makeRequest(
+  path: string,
+  options?: { method?: string; secret?: string | null; bearerToken?: string | null },
+): Request {
   const headers = new Headers();
-  const secret = options?.secret === undefined ? TEST_SECRET : options.secret;
-  if (secret !== null) {
-    headers.set("X-RapidAPI-Proxy-Secret", secret);
+  if (options?.bearerToken !== undefined) {
+    if (options.bearerToken !== null) {
+      headers.set("Authorization", `Bearer ${options.bearerToken}`);
+    }
+  } else {
+    const secret = options?.secret === undefined ? TEST_SECRET : options.secret;
+    if (secret !== null) {
+      headers.set("X-RapidAPI-Proxy-Secret", secret);
+    }
   }
   return new Request(`https://api.example.com${path}`, {
     method: options?.method ?? "GET",
     headers,
+  });
+}
+
+function signNearBody(secret: string, body: string): string {
+  return crypto.createHmac("sha256", secret).update(body).digest("hex");
+}
+
+function makeNearWebhookRequest(
+  body: string,
+  options?: { method?: string; signature?: string | null; headerName?: string },
+): Request {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (options?.signature !== null) {
+    const sig = options?.signature ?? signNearBody(TEST_NEAR_SECRET, body);
+    headers.set(options?.headerName ?? "X-NEAR-Signature", sig);
+  }
+  return new Request("https://api.example.com/near/webhook", {
+    method: options?.method ?? "POST",
+    headers,
+    body: (options?.method ?? "POST") === "GET" ? undefined : body,
   });
 }
 
@@ -301,6 +344,8 @@ describe("Cloudflare Worker API", () => {
   const env: Env = {
     DB: createMockD1(),
     RAPIDAPI_PROXY_SECRET: TEST_SECRET,
+    AGENT_MARKET_TOKEN: TEST_AGENT_TOKEN,
+    NEAR_WEBHOOK_SECRET: TEST_NEAR_SECRET,
   };
 
   it("rejects missing or invalid RapidAPI proxy secret with 401 on all endpoints", async () => {
@@ -319,10 +364,28 @@ describe("Cloudflare Worker API", () => {
     }
   });
 
-  it("fails closed with 500 when RAPIDAPI_PROXY_SECRET is not configured", async () => {
+  it("accepts Authorization Bearer AGENT_MARKET_TOKEN and rejects invalid tokens", async () => {
+    const okRes = await handler.fetch(
+      makeRequest("/v1/verified-buys/ACME?days=90", { bearerToken: TEST_AGENT_TOKEN }),
+      env,
+    );
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as { count: number; ticker: string };
+    assert.equal(okBody.ticker, "ACME");
+    assert.equal(okBody.count, 1);
+
+    const badRes = await handler.fetch(
+      makeRequest("/health", { bearerToken: "wrong-bearer-token" }),
+      env,
+    );
+    assert.equal(badRes.status, 401);
+  });
+
+  it("fails closed with 500 when neither RAPIDAPI_PROXY_SECRET nor AGENT_MARKET_TOKEN is configured", async () => {
     const res = await handler.fetch(makeRequest("/health"), {
       DB: createMockD1(),
       RAPIDAPI_PROXY_SECRET: "",
+      AGENT_MARKET_TOKEN: "",
     });
     assert.equal(res.status, 500);
   });
@@ -413,7 +476,6 @@ describe("Cloudflare Worker API", () => {
   });
 
   it("GET /v1/verified-buys/{ticker}?days=90 filters by ticker and rolling window", async () => {
-    // Now is 2026-03-15 -> 90 days cutoff is 2025-12-15 -> includes 2026-03-10 ACME, excludes 2025-11-01 ACME
     const res90 = await handler.fetch(makeRequest("/v1/verified-buys/acme?days=90"), env);
     assert.equal(res90.status, 200);
     const body90 = (await res90.json()) as {
@@ -427,7 +489,6 @@ describe("Cloudflare Worker API", () => {
     assert.equal(body90.count, 1);
     assert.equal(body90.data_as_of, "2026-03-10");
 
-    // 180 days cutoff is 2025-09-16 -> includes both ACME buys
     const res180 = await handler.fetch(makeRequest("/v1/verified-buys/ACME?days=180"), env);
     assert.equal(res180.status, 200);
     const body180 = (await res180.json()) as { count: number; limit: number };
@@ -440,7 +501,6 @@ describe("Cloudflare Worker API", () => {
     assert.equal(bodyLimit1.count, 1);
     assert.equal(bodyLimit1.limit, 1);
 
-    // Unknown ticker -> 200 empty list + data_as_of
     const emptyTickerRes = await handler.fetch(makeRequest("/v1/verified-buys/ZZZZ?days=90"), env);
     assert.equal(emptyTickerRes.status, 200);
     const emptyBody = (await emptyTickerRes.json()) as { data: unknown[]; data_as_of: string };
@@ -466,6 +526,73 @@ describe("Cloudflare Worker API", () => {
     const emptyBody = (await emptyRes.json()) as { data: unknown[]; data_as_of: string };
     assert.deepEqual(emptyBody.data, []);
     assert.equal(emptyBody.data_as_of, "2026-03-10");
+  });
+
+  it("POST /near/webhook verifies HMAC-SHA256 signature and returns ticker & market audit reports", async () => {
+    const getRes = await handler.fetch(
+      makeNearWebhookRequest("", { method: "GET", signature: null }),
+      env,
+    );
+    assert.equal(getRes.status, 405);
+    assert.equal(getRes.headers.get("Allow"), "POST");
+
+    const unconfiguredRes = await handler.fetch(
+      makeNearWebhookRequest(JSON.stringify({ ticker: "ACME" })),
+      { DB: createMockD1(), NEAR_WEBHOOK_SECRET: "" },
+    );
+    assert.equal(unconfiguredRes.status, 500);
+
+    const missingSigRes = await handler.fetch(
+      makeNearWebhookRequest(JSON.stringify({ ticker: "ACME" }), { signature: null }),
+      env,
+    );
+    assert.equal(missingSigRes.status, 401);
+
+    const badSigRes = await handler.fetch(
+      makeNearWebhookRequest(JSON.stringify({ ticker: "ACME" }), { signature: "deadbeef" }),
+      env,
+    );
+    assert.equal(badSigRes.status, 401);
+
+    const tickerPayload = JSON.stringify({ task_id: "near-task-1", ticker: "DLTA", days: 30 });
+    const tickerRes = await handler.fetch(
+      makeNearWebhookRequest(tickerPayload, {
+        signature: `sha256=${signNearBody(TEST_NEAR_SECRET, tickerPayload)}`,
+        headerName: "X-Hub-Signature-256",
+      }),
+      env,
+    );
+    assert.equal(tickerRes.status, 200);
+    const tickerBody = (await tickerRes.json()) as {
+      status: string;
+      task_id: string;
+      ticker: string;
+      verified_buys: unknown[];
+      exclusions: Array<{ reason: string }>;
+      report_markdown: string;
+      disclaimer: string;
+    };
+    assert.equal(tickerBody.status, "ok");
+    assert.equal(tickerBody.task_id, "near-task-1");
+    assert.equal(tickerBody.ticker, "DLTA");
+    assert.equal(tickerBody.verified_buys.length, 0);
+    assert.equal(tickerBody.exclusions.length, 1);
+    assert.equal(tickerBody.exclusions[0]?.reason, "10b5-1");
+    assert.ok(tickerBody.report_markdown.includes("SEC Form 4 Footnote Audit Report"));
+    assert.ok(tickerBody.report_markdown.includes("10b5-1"));
+    assert.equal(tickerBody.disclaimer, DISCLAIMER);
+
+    const marketPayload = JSON.stringify({ task_id: "near-task-2" });
+    const marketRes = await handler.fetch(makeNearWebhookRequest(marketPayload), env);
+    assert.equal(marketRes.status, 200);
+    const marketBody = (await marketRes.json()) as {
+      verified_buys: Array<{ ticker: string }>;
+      exclusions: Array<{ ticker: string }>;
+      report_markdown: string;
+    };
+    assert.equal(marketBody.verified_buys.length, 2);
+    assert.equal(marketBody.exclusions.length, 1);
+    assert.ok(marketBody.report_markdown.includes("ACME"));
   });
 
   it("validates invalid query parameters and unknown routes", async () => {
