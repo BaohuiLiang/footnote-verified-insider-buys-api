@@ -1,0 +1,6 @@
+{
+  "name": "footnote-verified-insider-buys-api",
+  "description": "Read-only Cloudflare Worker + D1 API and SEC EDGAR Form 4 ingestion pipeline for footnote-verified insider open-market purchases.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

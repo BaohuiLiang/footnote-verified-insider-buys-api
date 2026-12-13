@@ -1,0 +1,23 @@
+{
+  "name": "footnote-verified-insider-buys-api",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Footnote-verified SEC Form 4 insider buys read-only API on Cloudflare Workers and D1.",
+  "scripts": {
+    "dev": "tsx src/dev-server.ts",
+    "dev:wrangler": "wrangler dev --port 3000",
+    "build": "esbuild src/worker.ts --bundle --format=esm --platform=neutral --target=es2022 --outfile=dist/worker.js",
+    "lint": "tsc --noEmit",
+    "test": "node --import tsx --test tests/worker.test.ts",
+    "test:worker": "node --import tsx --test tests/worker.test.ts",
+    "test:ingest": "pytest tests/test_scan_form4.py",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2"
+  }
+}

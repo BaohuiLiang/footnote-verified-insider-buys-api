@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+coverage/
+.wrangler/
+.dev.vars
+.env*
+!.env.example
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+state/
+output/
+.DS_Store
+*.log

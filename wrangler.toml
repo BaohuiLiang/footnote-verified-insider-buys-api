@@ -1,0 +1,11 @@
+name = "footnote-verified-insider-buys-api"
+main = "src/worker.ts"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "footnote-verified-insider-buys"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Configure the RapidAPI shared proxy secret via Wrangler (never commit secrets):
+#   wrangler secret put RAPIDAPI_PROXY_SECRET
