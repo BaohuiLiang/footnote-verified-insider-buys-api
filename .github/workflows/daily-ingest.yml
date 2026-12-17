@@ -1,3 +1,4 @@
+# Workflow edits pushed via Readonly Workspace Bridge deploy key
 name: Daily SEC Form 4 Ingestion
 
 on:
